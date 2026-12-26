@@ -1,4 +1,5 @@
-"""Server giả lập Ollama (/api/chat) và OpenAI (/v1/chat/completions), có cài lỗi cố ý.
+"""Server giả lập Ollama (/api/chat), OpenAI (/v1/chat/completions) và Claude (/v1/messages),
+có cài lỗi cố ý.
 
     python3 mock_server.py PORT [DELAY_GIÂY] [FILE_LOG]
 
@@ -123,9 +124,50 @@ def respond(user, single):
     return text
 
 
+# Model giả của nhà cung cấp API → lỗi trả về: (mã HTTP, nội dung).
+API_ERRORS = {
+    "no-quota": (429, {"error": {"message": "You exceeded your current quota. " + "x" * 300,
+                                 "type": "insufficient_quota"}}),
+    "bad-key": (400, [{"error": {"code": 400, "message": "Please pass a valid API key",
+                                 "status": "INVALID_ARGUMENT"}}]),
+}
+
+
+def api_reject(path, req):
+    """Lỗi 400 / 429 như API thật: tham số model không nhận, schema sai khuôn, hết hạn mức."""
+    model = req.get("model") or ""
+    if model in API_ERRORS:
+        return API_ERRORS[model]
+    bad = None
+    if path.startswith("/v1/messages"):
+        fmt = (req.get("output_config") or {}).get("format")
+        if "temperature" in req:
+            bad = "temperature: Extra inputs are not permitted"
+        elif '"maxItems":' in json.dumps(fmt or {}):
+            bad = "output_config.format.schema: For 'array' type, property 'maxItems' is not supported"
+        elif model == "claude-haiku-4-5" and "effort" in (req.get("output_config") or {}):
+            bad = "This model does not support the effort parameter."
+        elif fmt and fmt["schema"].get("additionalProperties") is not False:
+            bad = "output_config.format.schema: 'additionalProperties' must be false"
+    elif model.startswith("gpt-"):
+        if "temperature" in req:
+            bad = "Unsupported parameter: 'temperature' is not supported with this model."
+        elif "max_tokens" in req:
+            bad = "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."
+    return (400, {"error": {"type": "invalid_request_error", "message": bad}}) if bad else None
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    def send_json(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
@@ -152,7 +194,15 @@ class H(BaseHTTPRequestHandler):
         if req.get("model") == "nothink-model" and "think" in req:   # model không có chế độ thinking
             self.send_response(400); self.end_headers()
             self.wfile.write(b'{"error":"\\"nothink-model\\" does not support thinking"}'); return
-        if "response_format" in req:              # giả lập server không hỗ trợ JSON schema
+        rejected = api_reject(self.path, req)
+        if rejected:
+            if LOG:
+                with open(LOG, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"path": self.path, "model": req.get("model"),
+                                        "error": rejected[0]}) + "\n")
+            self.send_json(*rejected); return
+        strict = (req.get("response_format") or {}).get("json_schema", {}).get("strict")
+        if "response_format" in req and not strict:   # giả lập server không hỗ trợ JSON schema
             self.send_response(400); self.end_headers()
             self.wfile.write(b'{"error":"response_format not supported"}'); return
         time.sleep(DELAY)
@@ -170,23 +220,33 @@ class H(BaseHTTPRequestHandler):
             with open(LOG, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"path": self.path, "model": req.get("model"),
                                     "single": single, "think": req.get("think"),
-                                    "schema": "format" in req,
+                                    "schema": "format" in req or bool(strict)
+                                    or "format" in (req.get("output_config") or {}),
+                                    "auth": self.headers.get("x-api-key")
+                                    or self.headers.get("Authorization"),
+                                    "keys": sorted(req), "beta": self.headers.get("anthropic-beta"),
+                                    "effort": req.get("reasoning_effort")
+                                    or (req.get("output_config") or {}).get("effort"),
+                                    "max_completion_tokens": req.get("max_completion_tokens"),
                                     "options": req.get("options"), "max_tokens": req.get("max_tokens"),
                                     "head": user[:200], "user": user[-400:]},
                                    ensure_ascii=False) + "\n")
         if self.path.startswith("/api/chat"):
             resp = {"message": {"role": "assistant", "content": text}, "eval_count": len(text) // 3,
                     "eval_duration": int(0.05e9), "done_reason": "length" if truncated else "stop"}
+        elif self.path.startswith("/v1/messages"):
+            # Model này từ chối mọi lượt dịch có chữ "father", kèm phần chữ đã viết dở.
+            refused = req["model"] == "claude-refuses" and "Dịch " in user and "ather" in user
+            resp = {"id": "msg_1", "type": "message", "role": "assistant", "model": req["model"],
+                    "content": [{"type": "thinking", "thinking": "", "signature": "x"},
+                                {"type": "text", "text": text}],
+                    "stop_reason": "refusal" if refused else "end_turn", "stop_sequence": None,
+                    "usage": {"input_tokens": 10, "output_tokens": len(text) // 3 + 1}}
         else:
             resp = {"choices": [{"message": {"role": "assistant", "content": text},
                                  "finish_reason": "length" if truncated else "stop"}],
                     "usage": {"completion_tokens": len(text) // 3}}
-        data = json.dumps(resp).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self.send_json(200, resp)
 
 
 ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

@@ -1,6 +1,6 @@
 # epub-translator
 
-Dịch sách EPUB từ tiếng Anh sang tiếng Việt bằng LLM chạy trên máy (Ollama hoặc LM Studio), giữ nguyên định dạng sách. Sau khi dịch, chính model chấm lại bản dịch và viết lại những đoạn kém.
+Dịch sách EPUB từ tiếng Anh sang tiếng Việt bằng LLM chạy trên máy (Ollama hoặc LM Studio) hoặc qua API (Claude, OpenAI, Gemini, OpenRouter), giữ nguyên định dạng sách. Sau khi dịch, chính model chấm lại bản dịch và viết lại những đoạn kém.
 
 ## Cài đặt
 
@@ -9,6 +9,8 @@ Dịch sách EPUB từ tiếng Anh sang tiếng Việt bằng LLM chạy trên m
 ```
 
 Script cài `lxml` vào `.venv`, cài Ollama và tải model mặc định `gemma4:12b-it-qat` (khoảng 7GB). Sau bước này không cần mạng. Yêu cầu Python 3.9+; trên macOS luôn gõ `python3`.
+
+Chỉ dùng model qua API thì chạy `./setup_mac.sh claude` (hoặc `openai`, `gemini`, `openrouter`): bỏ qua Ollama và phần tải model.
 
 ## Dịch
 
@@ -31,6 +33,31 @@ caffeinate -i python3 epub_translate.py run ~/Desktop/sach.epub --no-pause
 Kết quả nằm cạnh file sách: `~/Desktop/sach.vi.epub` (bản dịch), `~/Desktop/sach.glossary.md` (bảng nhân vật), `~/Desktop/sach.vi-review.html` (báo cáo chấm) và `~/Desktop/sach.vi-cache.jsonl` (bản dịch từng đoạn, cần giữ lại nếu còn muốn chạy tiếp hoặc sửa).
 
 Đổi model: `--model qwen3:14b`. Dùng LM Studio: `--backend openai --model "<tên trong LM Studio>"`.
+
+## Dùng model qua API
+
+Mặc định model chạy trên máy (`--provider local`). Để dùng model của nhà cung cấp, đặt API key rồi thêm `--provider` vào bất kỳ lệnh nào có gọi model:
+
+```bash
+export OPENAI_API_KEY="..."
+python3 epub_translate.py run ~/Desktop/sach.epub --provider openai --max-segments 40 --open
+```
+
+| `--provider` | Biến môi trường chứa key | Model mặc định |
+|---|---|---|
+| `local` | không cần | `gemma4:12b-it-qat` |
+| `claude` | `ANTHROPIC_API_KEY` | `claude-opus-5-6` |
+| `openai` | `OPENAI_API_KEY` | `gpt-6.3-astra` |
+| `gemini` | `GEMINI_API_KEY` | `gemini-helium` |
+| `openrouter` | `OPENROUTER_API_KEY` | phải chỉ định, vd `--model anthropic/claude-opus-5.6` |
+
+Riêng Claude có thể đăng nhập bằng trình duyệt thay cho key:
+
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+```
+
+Đổi model bằng `--model`; đổi hẳn mặc định bằng `export EPUBTR_PROVIDER=openai`. Nội dung sách được gửi tới nhà cung cấp và tính phí theo token.
 
 ## Bảng nhân vật
 
@@ -72,7 +99,8 @@ Xưng hô sai từ một chương nào đó: sửa bảng nhân vật, rồi d�
 | Hiện tượng | Cách xử lý |
 |---|---|
 | `Không kết nối được tới server model` | `open -a Ollama` |
-| `HTTP 404 … not found` | Sai tên model; xem `ollama list` |
+| `HTTP 404 … not found` | Sai tên model; xem `ollama list` hoặc danh sách model của nhà cung cấp |
+| `Chưa có API key` / `HTTP 401` | Đặt đúng biến môi trường ở mục [Dùng model qua API](#dùng-model-qua-api) |
 | Mỗi lần chỉ dịch một ít rồi dừng | Bỏ `--max-segments` |
 | Rất chậm, Memory Pressure đỏ | Đóng các app nặng hoặc dùng model nhỏ hơn |
 | Chữ có dấu hiện ô vuông | `build ~/Desktop/sach.epub --drop-fonts` |

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-epub_translate.py - Dịch sách EPUB tiếng Anh sang tiếng Việt bằng LLM chạy trên máy.
+epub_translate.py - Dịch sách EPUB tiếng Anh sang tiếng Việt bằng LLM chạy trên máy hoặc qua API.
 
-Backend: Ollama (mặc định) hoặc mọi server tương thích OpenAI
-         (LM Studio, mlx_lm.server, llama.cpp server).
-Phụ thuộc duy nhất ngoài thư viện chuẩn: lxml (./setup_mac.sh cài vào .venv; script tự dùng
-.venv nên chỉ cần gõ `python3`, không cần kích hoạt môi trường ảo).
+--provider local (mặc định): model trên máy, qua Ollama hoặc mọi server tương thích OpenAI
+           (LM Studio, mlx_lm.server, llama.cpp server) — chọn bằng --backend.
+--provider claude | openai | gemini | openrouter: model của nhà cung cấp, cần API key.
+Phụ thuộc ngoài thư viện chuẩn: lxml, và anthropic nếu dùng --provider claude (./setup_mac.sh
+cài vào .venv; script tự dùng .venv nên chỉ cần gõ `python3`, không cần kích hoạt môi trường ảo).
 
 Các lệnh:
   run         CẢ PIPELINE trong một lệnh: kiểm tra → bảng nhân vật → dịch → chấm + tự sửa →
@@ -24,6 +25,7 @@ Các lệnh:
 Ví dụ:
   python3 epub_translate.py run sach.epub                       # làm tất cả
   python3 epub_translate.py run sach.epub --max-segments 40     # chạy thử cả pipeline
+  python3 epub_translate.py run sach.epub --provider claude     # dùng model qua API
   python3 epub_translate.py info sach.epub
   python3 epub_translate.py check --model gemma4:12b-it-qat
   python3 epub_translate.py characters sach.epub --model gemma4:12b-it-qat -o glossary.md
@@ -776,6 +778,43 @@ class LLMError(Exception):
     pass
 
 
+# Nhà cung cấp model qua API (--provider). Ngoài bảng này là "local": model trên máy (--backend).
+# Claude dùng SDK anthropic; các nhà cung cấp còn lại dùng chung giao thức Chat Completions.
+PROVIDERS = {
+    "claude": {"name": "Claude API", "base": "https://api.anthropic.com",
+               "env": ("ANTHROPIC_API_KEY",), "model": "claude-opus-5-6"},
+    "openai": {"name": "OpenAI API", "base": "https://api.openai.com/v1",
+               "env": ("OPENAI_API_KEY",), "model": "gpt-6.3-astra",
+               "limit": "max_completion_tokens"},
+    "gemini": {"name": "Gemini API",
+               "base": "https://generativelanguage.googleapis.com/v1beta/openai",
+               "env": ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "model": "gemini-helium"},
+    "openrouter": {"name": "OpenRouter", "base": "https://openrouter.ai/api/v1",
+                   "env": ("OPENROUTER_API_KEY",), "model": None},
+}
+
+# Tham số không phải model nào cũng nhận → các từ nhận ra nó trong thông báo HTTP 400.
+OPTIONAL_PARAMS = {"temperature": ("temperature",),
+                   "effort": ("reasoning", "thinking", "effort"),
+                   "fallbacks": ("fallback",)}
+_REJECTED: dict = {}      # (nhà cung cấp, địa chỉ, model) → các tham số model đó đã từ chối
+
+# Dòng model Claude có cơ chế chuyển sang model khác khi bộ lọc an toàn từ chối.
+CLAUDE_FALLBACK_RE = re.compile(r"claude-(fable-5|mythos-5-|opus-5|sonnet-5-)")
+
+
+def strict_schema(node):
+    """Bản sao của JSON schema với additionalProperties: false ở mọi object (các API bắt buộc)."""
+    if isinstance(node, list):
+        return [strict_schema(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: strict_schema(v) for k, v in node.items()}
+    if node.get("type") == "object":
+        out["additionalProperties"] = False
+    return out
+
+
 _LLMS: list = []          # mọi kết nối model đã tạo trong lần chạy này
 
 
@@ -795,11 +834,24 @@ def release_models(keep: bool = False) -> None:
 
 class LLM:
     def __init__(self, args):
-        self.backend = args.backend
+        self.provider = args.provider
+        self.cloud = PROVIDERS.get(args.provider)      # None = model chạy trên máy
+        self.backend = args.backend                    # None khi dùng API
         self.model = args.model
-        default = "http://localhost:11434" if args.backend == "ollama" else "http://localhost:1234/v1"
+        self.custom_base = args.base_url
+        if self.cloud:
+            default = self.cloud["base"]
+            # Không có key thì để trống: báo lỗi ở lượt gọi đầu (SDK Claude còn tự tìm phiên đăng nhập).
+            self.api_key = args.api_key or next(
+                (os.environ[v] for v in self.cloud["env"] if os.environ.get(v)), "")
+        else:
+            default = ("http://localhost:11434" if args.backend == "ollama"
+                       else "http://localhost:1234/v1")
+            self.api_key = args.api_key or os.environ.get("OPENAI_API_KEY") or "local"
         self.base = (args.base_url or default).rstrip("/")
-        self.api_key = args.api_key or os.environ.get("OPENAI_API_KEY") or "local"
+        self.rejected: set = _REJECTED.setdefault((self.provider, self.base, self.model), set())
+        self.client = None             # client của SDK anthropic, tạo ở lượt gọi đầu
+        self.warned_refusal = False
         # Thinking mặc định TẮT: với dịch thuật nó chậm gấp nhiều lần và hay "nghĩ" hết
         # giới hạn token trước khi kịp trả lời.
         self.think = bool(getattr(args, "think", False)) and not getattr(args, "no_think", False)
@@ -807,7 +859,12 @@ class LLM:
         # Giới hạn token đầu ra mỗi lượt: tự tính theo độ dài đoạn, hoặc --max-tokens.
         # Bật --think thì cộng thêm ngân sách cho phần suy nghĩ và mở rộng ngữ cảnh.
         self.max_tokens = int(getattr(args, "max_tokens", 0) or 0)
-        self.think_budget = int(getattr(args, "think_budget", 0) or 4096) if self.think else 0
+        think_budget = int(getattr(args, "think_budget", 0) or 0)
+        if self.cloud:
+            # Model qua API phần lớn luôn suy luận và tính phần đó vào giới hạn đầu ra: chừa sẵn chỗ.
+            self.think_budget = think_budget or (16384 if self.think else 8192)
+        else:
+            self.think_budget = (think_budget or 4096) if self.think else 0
         self.num_ctx = args.num_ctx or (16384 if self.think else 8192)
         self.last_truncated = False    # lượt gọi gần nhất có bị cắt vì chạm giới hạn không
         self.last_budget = 0
@@ -836,18 +893,21 @@ class LLM:
                 with self.opener.open(req, timeout=self.timeout) as r:
                     return json.loads(r.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
-                msg = e.read().decode("utf-8", "replace")[:300]
-                if e.code in (400, 401, 403, 404):
-                    hint = ""
-                    if e.code == 404 and self.backend == "ollama":
-                        hint = f"\n  → Kiểm tra tên model bằng `ollama list`, hoặc tải: ollama pull {self.model}"
-                    raise LLMError(f"HTTP {e.code}: {msg}{hint}") from None
+                full = e.read().decode("utf-8", "replace")
+                msg = full[:300]
+                # 402 / insufficient_quota: hết tiền trong tài khoản — chờ rồi thử lại cũng vô ích.
+                if e.code in (400, 401, 402, 403, 404) or "insufficient_quota" in full:
+                    raise LLMError(f"HTTP {e.code}: {msg}{self.http_hint(e.code, full)}") from None
                 err = f"HTTP {e.code}: {msg}"
+                retry_after = e.headers.get("Retry-After") or ""
+                if retry_after.isdigit():
+                    delay = max(delay, min(int(retry_after), 120))
             except (urllib.error.URLError, OSError, ValueError) as e:
                 err = str(getattr(e, "reason", e))
             if attempt == 0 and "refused" in err.lower():
                 log("  ! Không kết nối được tới server model. "
-                    + ("Ollama đã chạy chưa? (mở app Ollama hoặc `ollama serve`)"
+                    + (f"Kiểm tra mạng và địa chỉ {self.base}." if self.cloud else
+                       "Ollama đã chạy chưa? (mở app Ollama hoặc `ollama serve`)"
                        if self.backend == "ollama" else
                        "Server (LM Studio / mlx_lm.server) đã bật chưa?"))
             log(f"  ! Lỗi gọi model ({err}). Thử lại sau {delay}s…")
@@ -855,16 +915,44 @@ class LLM:
             delay = min(delay * 2, 60)
         raise LLMError(f"Gọi model thất bại nhiều lần: {err}")
 
+    def http_hint(self, code: int, msg: str) -> str:
+        """Gợi ý cách xử lý, nối vào sau thông báo lỗi HTTP."""
+        if self.backend == "ollama" and code == 404:
+            return f"\n  → Kiểm tra tên model bằng `ollama list`, hoặc tải: ollama pull {self.model}"
+        if not self.cloud:
+            return ""
+        if code in (401, 403) or "api key" in msg.lower():
+            return f"\n  → Kiểm tra API key ({self.cloud['env'][0]} hoặc --api-key)."
+        if code == 402 or "insufficient_quota" in msg or "credit balance" in msg:
+            return f"\n  → Tài khoản {self.cloud['name']} đã hết hạn mức hoặc hết tiền."
+        if code == 404:
+            return f"\n  → Kiểm tra tên model ({self.model}) trong danh sách của {self.cloud['name']}."
+        return ""
+
+    def _rejected_param(self, msg: str) -> str | None:
+        """Tên tham số tuỳ chọn bị thông báo HTTP 400 này từ chối (chưa từng bỏ trước đó)."""
+        low = msg.lower()
+        return next((name for name, words in OPTIONAL_PARAMS.items()
+                     if name not in self.rejected and any(w in low for w in words)), None)
+
+    def _refused(self) -> None:
+        """Bộ lọc an toàn của nhà cung cấp từ chối: coi như trả lời rỗng để đi vào nhánh dịch lại."""
+        if not self.warned_refusal:
+            self.warned_refusal = True
+            log(f"  ! {self.cloud['name']} từ chối trả lời một lượt (bộ lọc nội dung). Đoạn liên quan "
+                "sẽ được thử lại riêng; vẫn bị từ chối thì giữ tiếng Anh.")
+
     def chat(self, system: str, user: str, max_tokens: int, temperature: float,
              schema: dict | None = None):
         """Trả về (text, số token sinh ra, số giây sinh, có_thinking).
 
         schema: ép model trả JSON đúng khuôn (structured output). Server không hỗ trợ
-        (HTTP 400) thì tự chuyển sang chế độ thường cho các lượt sau."""
+        (HTTP 400) thì tự chuyển sang chế độ thường cho các lượt sau. Tương tự, tham số tuỳ chọn
+        mà model của nhà cung cấp không nhận (vd temperature) thì được bỏ rồi gọi lại."""
         use_schema = schema is not None and self.schema_ok
         budget = self.budget(max_tokens, len(system) + len(user))
         last: LLMError | None = None
-        for _ in range(3):
+        for _ in range(3 + len(OPTIONAL_PARAMS)):
             try:
                 result = self._chat(system, user, budget, temperature,
                                     schema if use_schema else None)
@@ -881,7 +969,12 @@ class LLM:
                     # Model không có chế độ thinking: bỏ hẳn tham số think.
                     self.think_param_ok = False
                     continue
-                if use_schema:
+                if self.cloud:
+                    param = self._rejected_param(msg)
+                    if param:
+                        self.rejected.add(param)
+                        continue
+                if use_schema and not self.http_hint(400, msg):
                     self.schema_ok = use_schema = False
                     log("  ! Server không nhận ràng buộc JSON schema — chuyển sang chế độ thường.")
                     continue
@@ -939,7 +1032,64 @@ class LLM:
         return ("server không cho script tắt được. Trong LM Studio: tắt Thinking/Reasoning "
                 "trong cài đặt model, hoặc dùng bản Instruct không-thinking.")
 
+    def _chat_claude(self, system, user, max_tokens, schema):
+        """Gọi Claude qua SDK anthropic (SDK tự thử lại khi quá tải / lỗi mạng)."""
+        try:
+            import anthropic
+        except ImportError:
+            raise LLMError("Thiếu thư viện anthropic (cần cho --provider claude). Cài bằng:\n"
+                           f"  {sys.executable} -m pip install anthropic") from None
+        # Không gửi temperature: các model Claude hiện tại không nhận tham số này.
+        config: dict = {}
+        if "effort" not in self.rejected:
+            config["effort"] = "high" if self.think else "low"
+        if schema is not None:
+            config["format"] = {"type": "json_schema", "schema": anthropic.transform_schema(schema)}
+        body: dict = {
+            "model": self.model, "max_tokens": max_tokens,
+            # System prompt giống hệt nhau ở mọi lượt → cache để giảm chi phí đầu vào.
+            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": user}]}
+        if config:
+            body["output_config"] = config
+        if CLAUDE_FALLBACK_RE.match(self.model) and "fallbacks" not in self.rejected:
+            body.update(fallbacks="default", betas=["server-side-fallback-2026-07-01"])
+        t0 = time.time()
+        try:
+            if self.client is None:
+                opts: dict = {"timeout": self.timeout, "max_retries": 5}
+                if self.api_key:
+                    opts["api_key"] = self.api_key
+                if self.custom_base:
+                    opts["base_url"] = self.base
+                self.client = anthropic.Anthropic(**opts)
+            msg = self.client.beta.messages.create(**body)
+        except anthropic.APIStatusError as e:
+            text = str(e.message)[:300]
+            raise LLMError(f"HTTP {e.status_code}: {text}"
+                           f"{self.http_hint(e.status_code, text)}") from None
+        except anthropic.APIConnectionError as e:
+            raise LLMError(f"Không kết nối được tới {self.base}: {e}") from None
+        except TypeError as e:
+            if "authentication" not in str(e):
+                raise
+            raise LLMError("Chưa có thông tin đăng nhập Claude API: chạy `ant auth login`, hoặc đặt "
+                           "biến môi trường ANTHROPIC_API_KEY.") from None
+        self.last_truncated = msg.stop_reason == "max_tokens"
+        text = "".join(b.text for b in msg.content if b.type == "text")
+        if msg.stop_reason == "refusal":
+            self._refused()
+            text = ""
+        elif msg.stop_reason == "schema_enforcement_failed":
+            text = ""                  # đầu ra không khớp schema: bỏ, nơi gọi sẽ hỏi lại
+        return text, msg.usage.output_tokens or 1, max(time.time() - t0, 1e-6), False
+
     def _chat(self, system, user, max_tokens, temperature, schema):
+        if self.provider == "claude":
+            return self._chat_claude(system, user, max_tokens, schema)
+        if self.cloud and not self.api_key:
+            raise LLMError(f"Chưa có API key cho {self.cloud['name']}: đặt biến môi trường "
+                           f"{self.cloud['env'][0]}, hoặc dùng --api-key.")
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         t0 = time.time()
         if self.backend == "ollama":
@@ -960,17 +1110,28 @@ class LLM:
             ntok = int(data.get("eval_count") or 0)
             secs = (data.get("eval_duration") or 0) / 1e9 or (time.time() - t0)
         else:
-            body = {"model": self.model, "messages": msgs, "temperature": temperature,
-                    "max_tokens": max_tokens, "stream": False}
+            body = {"model": self.model, "messages": msgs, "stream": False,
+                    (self.cloud or {}).get("limit", "max_tokens"): max_tokens}
+            if "temperature" not in self.rejected:
+                body["temperature"] = temperature
+            if self.cloud and "effort" not in self.rejected:
+                body["reasoning_effort"] = "high" if self.think else "low"
             if schema is not None:
-                body["response_format"] = {"type": "json_schema",
-                                           "json_schema": {"name": "result", "schema": schema}}
+                js = {"name": "result", "schema": schema}
+                if self.cloud:
+                    js.update(schema=strict_schema(schema), strict=True)
+                body["response_format"] = {"type": "json_schema", "json_schema": js}
             data = self._post(self.base + "/chat/completions", body)
             choice = (data.get("choices") or [{}])[0]
             msg = choice.get("message") or {}
             text = msg.get("content") or ""
             self.last_truncated = choice.get("finish_reason") == "length"
-            thinking = bool(msg.get("reasoning_content") or msg.get("reasoning")) or "<think>" in text
+            if self.cloud and (msg.get("refusal") or choice.get("finish_reason") == "content_filter"):
+                self._refused()
+                text = ""
+            # Model qua API tự quyết định việc suy luận: không cảnh báo như với model trên máy.
+            thinking = not self.cloud and (
+                bool(msg.get("reasoning_content") or msg.get("reasoning")) or "<think>" in text)
             ntok = int((data.get("usage") or {}).get("completion_tokens") or 0)
             secs = time.time() - t0
         if not ntok:
@@ -2195,8 +2356,29 @@ def default_glossary(epub: str) -> str:
     return os.path.splitext(epub)[0] + ".glossary.md"
 
 
-# Model mặc định cho mọi lệnh (đổi bằng --model, hoặc biến môi trường EPUBTR_MODEL).
-DEFAULT_MODEL = os.environ.get("EPUBTR_MODEL") or "gemma4:12b-it-qat"
+# Mặc định cho mọi lệnh, đổi bằng --provider / --model hoặc biến môi trường EPUBTR_PROVIDER /
+# EPUBTR_MODEL. EPUBTR_MODEL chỉ áp dụng cho nhà cung cấp mặc định: tên model của nơi này vô nghĩa
+# với nơi khác.
+DEFAULT_PROVIDER = os.environ.get("EPUBTR_PROVIDER") or "local"
+DEFAULT_LOCAL_MODEL = "gemma4:12b-it-qat"
+
+
+def resolve_model_args(ap: argparse.ArgumentParser, args) -> None:
+    """Điền backend, model và tên hiển thị (args.via) theo --provider."""
+    if args.provider != "local" and args.provider not in PROVIDERS:      # từ EPUBTR_PROVIDER
+        ap.error(f"nhà cung cấp không hợp lệ: {args.provider} (chọn: local, {', '.join(PROVIDERS)})")
+    cloud = PROVIDERS.get(args.provider)
+    if cloud and args.backend:
+        ap.error("--backend chỉ dùng cho model trên máy (--provider local)")
+    if not cloud:
+        args.backend = args.backend or "ollama"
+    if not args.model and args.provider == DEFAULT_PROVIDER:
+        args.model = os.environ.get("EPUBTR_MODEL")
+    if not args.model:
+        args.model = cloud["model"] if cloud else DEFAULT_LOCAL_MODEL
+    if not args.model and not getattr(args, "undo_fixes", False):
+        ap.error(f"--provider {args.provider} cần --model (vd: anthropic/claude-opus-5.6)")
+    args.via = cloud["name"] if cloud else args.backend
 
 
 def unique_segments(docs: list[Doc], cache: Cache, redo: list[str] | None = None) -> list[Segment]:
@@ -2253,14 +2435,15 @@ CHECK_SAMPLE = ("<p>She had <i>never</i> seen the sea before, and when at last i
 def cmd_check(args) -> int:
     """Gọi model một lần với đoạn mẫu: kiểm tra kết nối, định dạng, tốc độ."""
     llm = LLM(args)
-    log(f"Server : {llm.base}  ({args.backend})")
+    log(f"Server : {llm.base}  ({args.via})")
     log(f"Model  : {args.model}")
     el = etree.fromstring(CHECK_SAMPLE)
     src, mapping = encode(el, False)
     seg = Segment(el, src, mapping, False, "html", "check")
     args.context = 0
     tr = Translator(llm, build_system_prompt(args.prompt_file, args.glossary), args)
-    log("Đang gọi model (lượt đầu có thể lâu vì phải nạp model vào RAM)…")
+    log("Đang gọi model…" if llm.cloud else
+        "Đang gọi model (lượt đầu có thể lâu vì phải nạp model vào RAM)…")
     t0 = time.time()
     try:
         got = tr._ask([seg], args.temperature)
@@ -2301,7 +2484,8 @@ def cmd_check(args) -> int:
             book.close()
         est = int(sum(len(plain(s.src)) for s in pending) * 0.45)
         log(f"Ước tính  : {os.path.basename(args.epub)} còn {len(pending):,} đoạn, ~{est:,} token → "
-            f"khoảng {fmt_dur(est / tps)} ở tốc độ này (chưa tính máy nóng hạ xung)")
+            f"khoảng {fmt_dur(est / tps)} ở tốc độ này "
+            + ("(chưa tính phần suy luận của model)" if llm.cloud else "(chưa tính máy nóng hạ xung)"))
     return 0 if vi and tags_ok else 1
 
 
@@ -2343,7 +2527,7 @@ def cmd_review(args) -> int:
         gl_hash = hashlib.sha1(glossary.encode("utf-8")).hexdigest()[:12]
         llm = LLM(args)
         judge = Judge(llm, glossary)
-        log(f"Sách: {title} · giám khảo: {args.model} ({args.backend})")
+        log(f"Sách: {title} · giám khảo: {args.model} ({args.via})")
 
         calib = None
         if not args.no_calibration:
@@ -2498,7 +2682,7 @@ def run_translation(args, use_llm: bool) -> int:
             log(f"Sách: {book.meta('title') or os.path.basename(args.epub)}")
             cached = sum(1 for d in docs for s in d.segs if s.key in cache)
             log(f"{total:,} đoạn · đã có trong cache {cached:,} · "
-                f"lần này dịch {len(pending):,} · model {args.model} ({args.backend})")
+                f"lần này dịch {len(pending):,} · model {args.model} ({args.via})")
             if limited:
                 log(f"Chế độ DỊCH THỬ: chỉ dịch {args.max_segments} đoạn rồi dừng (--max-segments). "
                     "Bỏ tuỳ chọn này để dịch cả cuốn.")
@@ -2600,7 +2784,7 @@ def cmd_run(args) -> int:
         return time.time()
 
     log(f"Sách : {args.epub}")
-    log(f"Model: {args.model} ({args.backend}) · các bước: " + " → ".join(steps))
+    log(f"Model: {args.model} ({args.via}) · các bước: " + " → ".join(steps))
     try:
         # 1. Kiểm tra: phát hiện sớm Ollama chưa chạy / sai tên model, đồng thời nạp model.
         t = header("Kiểm tra model")
@@ -2672,19 +2856,29 @@ def cmd_run(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        description="Dịch EPUB Anh → Việt bằng LLM chạy trên máy (Ollama / LM Studio / mlx_lm).",
+        description="Dịch EPUB Anh → Việt bằng LLM chạy trên máy (Ollama / LM Studio / mlx_lm) "
+                    "hoặc qua API (Claude / OpenAI / Gemini / OpenRouter).",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def llm_opts(p):
-        p.add_argument("--model", default=DEFAULT_MODEL,
-                       help=f"tên model (mặc định {DEFAULT_MODEL}; đổi mặc định bằng biến "
-                            "môi trường EPUBTR_MODEL)")
-        p.add_argument("--backend", choices=["ollama", "openai"], default="ollama",
-                       help="ollama (mặc định) | openai = LM Studio, mlx_lm.server, llama.cpp")
-        p.add_argument("--base-url", help="mặc định: http://localhost:11434 (ollama), "
-                                          "http://localhost:1234/v1 (openai)")
-        p.add_argument("--api-key", help="thường không cần với server trên máy")
+        p.add_argument("--provider", choices=["local", *PROVIDERS], default=DEFAULT_PROVIDER,
+                       help="nơi chạy model: local = trên máy (mặc định), hoặc API của nhà cung cấp; "
+                            "đổi mặc định bằng biến môi trường EPUBTR_PROVIDER")
+        p.add_argument("--model",
+                       help=f"tên model (mặc định: {DEFAULT_LOCAL_MODEL} cho local, "
+                            + ", ".join(f"{c['model']} cho {n}" for n, c in PROVIDERS.items()
+                                        if c["model"])
+                            + "; openrouter phải chỉ định; đổi mặc định bằng biến môi trường "
+                              "EPUBTR_MODEL)")
+        p.add_argument("--backend", choices=["ollama", "openai"],
+                       help="server cho --provider local: ollama (mặc định) | openai = LM Studio, "
+                            "mlx_lm.server, llama.cpp")
+        p.add_argument("--base-url", help="địa chỉ server (mặc định: http://localhost:11434 cho "
+                                          "ollama, http://localhost:1234/v1 cho openai, địa chỉ "
+                                          "chính thức cho API)")
+        p.add_argument("--api-key", help="API key; nên đặt qua biến môi trường: "
+                                         + ", ".join(c["env"][0] for c in PROVIDERS.values()))
         p.add_argument("--num-ctx", type=int, default=0,
                        help="cửa sổ ngữ cảnh cho Ollama (mặc định 8192; 16384 khi --think)")
         p.add_argument("--max-tokens", type=int, default=0,
@@ -2695,8 +2889,9 @@ def main(argv=None) -> int:
         p.add_argument("--think", action="store_true",
                        help="BẬT chế độ suy nghĩ (thinking) của model — mặc định tắt vì chậm "
                             "gấp nhiều lần mà không làm câu văn hay hơn")
-        p.add_argument("--think-budget", type=int, default=4096,
-                       help="token cộng thêm cho phần suy nghĩ khi --think (4096)")
+        p.add_argument("--think-budget", type=int, default=0,
+                       help="token cộng thêm cho phần suy nghĩ (local: 4096 khi --think; "
+                            "API: 8192, hoặc 16384 khi --think)")
         p.add_argument("--keep-loaded", action="store_true",
                        help="giữ model trong RAM thêm 30 phút khi xong (mặc định: giải phóng "
                             "ngay để trả RAM cho máy)")
@@ -2801,6 +2996,8 @@ def main(argv=None) -> int:
     out_opts(p)
 
     args = ap.parse_args(argv)
+    if hasattr(args, "provider"):
+        resolve_model_args(ap, args)
     install_signal_handlers()
     try:
         if args.cmd == "run":

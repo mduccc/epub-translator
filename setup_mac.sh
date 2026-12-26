@@ -4,6 +4,8 @@
 #   ./setup_mac.sh                 # cài + Ollama + tải model mặc định (gemma4:12b-it-qat)
 #   ./setup_mac.sh qwen3:14b       # cài + Ollama + tải model khác
 #   ./setup_mac.sh lmstudio        # chỉ cài phần Python (bạn tự dùng LM Studio)
+#   ./setup_mac.sh claude          # chỉ cài phần Python, dùng model qua API
+#                                  # (claude | openai | gemini | openrouter)
 #
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -36,6 +38,22 @@ if [ "$MODEL" = "lmstudio" ]; then
 EOF
   exit 0
 fi
+
+case "$MODEL" in claude|openai|gemini|openrouter)
+  case "$MODEL" in
+    claude)     KEY=ANTHROPIC_API_KEY; M="" ; ./.venv/bin/python -m pip install --quiet anthropic ;;
+    openai)     KEY=OPENAI_API_KEY; M="" ;;
+    gemini)     KEY=GEMINI_API_KEY; M="" ;;
+    openrouter) KEY=OPENROUTER_API_KEY; M=' --model "<tên model trên OpenRouter>"' ;;
+  esac
+  say "Xong phần Python."
+  cat <<EOF
+   Đặt API key rồi kiểm tra:
+     export $KEY="<key của bạn>"
+     python3 epub_translate.py check --provider $MODEL$M
+EOF
+  exit 0
+esac
 
 # ---------------------------------------------------------------- Ollama
 say "Kiểm tra Ollama"

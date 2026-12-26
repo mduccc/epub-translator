@@ -26,6 +26,9 @@ SCRIPT = os.path.join(os.path.dirname(HERE), "epub_translate.py")
 TMP = tempfile.mkdtemp(prefix="epubtr_test_")
 BOOK = os.path.join(TMP, "book.epub")
 RESULTS = []
+# Môi trường sạch: API key và mặc định riêng của người chạy không được ảnh hưởng tới kiểm thử.
+ENV = {k: v for k, v in os.environ.items()
+       if not k.startswith(("EPUBTR_", "ANTHROPIC_", "OPENAI_", "GEMINI_", "GOOGLE_", "OPENROUTER_"))}
 
 
 # ----------------------------------------------------------------- tiện ích
@@ -53,8 +56,9 @@ def start_server(delay=0.0, log_path=None):
     raise RuntimeError("không khởi động được server giả lập")
 
 
-def run(*args, expect=0):
-    r = subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, timeout=180)
+def run(*args, expect=0, env=None):
+    r = subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, timeout=180,
+                       env={**ENV, **(env or {})})
     if expect is not None and r.returncode != expect:
         raise AssertionError(f"exit {r.returncode} (mong đợi {expect})\n{r.stdout}\n{r.stderr}")
     return r.stdout + r.stderr
@@ -285,7 +289,8 @@ def _():
         cache = os.path.join(TMP, "int.jsonl")
         cmd = [sys.executable, SCRIPT, "translate", BOOK, "--model", "t", "--base-url", url,
                "--cache", cache, "-o", os.path.join(TMP, "int.epub"), "--batch-max", "2"]
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             env=ENV)
         time.sleep(5)
         p.send_signal(signal.SIGINT)
         out, _ = p.communicate(timeout=30)
@@ -543,6 +548,122 @@ def _():
 
 
 run_server.terminate()
+
+
+# ----------------------------------------------------------------- nhà cung cấp API (--provider)
+
+API_LOG = os.path.join(TMP, "api.log")
+api_server, API_URL = start_server(log_path=API_LOG)
+OPENAI = ["--provider", "openai", "--base-url", API_URL + "/v1"]
+CLAUDE = ["--provider", "claude", "--base-url", API_URL]
+try:
+    import anthropic  # noqa: F401
+    HAS_ANTHROPIC = True
+except ImportError:
+    HAS_ANTHROPIC = False
+
+
+def api_log(path=None):
+    return [x for x in lines(API_LOG) if path is None or x["path"].startswith(path)]
+
+
+@test("--provider openai: key từ biến môi trường, model mặc định, tự bỏ temperature, ghi nhớ cho lượt sau")
+def _():
+    out = run("check", *OPENAI, env={"OPENAI_API_KEY": "sk-thu"})
+    assert "✓ giữ đúng thẻ" in out and "(OpenAI API)" in out, out
+    assert "Thinking" not in out and "RAM" not in out, "thông tin chỉ dành cho model trên máy"
+    rejected, ok = api_log()[-2:]
+    assert rejected["error"] == 400, "lượt đầu phải bị từ chối vì temperature"
+    assert ok["model"] == "gpt-6.3-astra" and ok["auth"] == "Bearer sk-thu", ok
+    assert ok["effort"] == "low" and ok["max_completion_tokens"] >= 1024 + 8192, ok
+    assert not {"temperature", "max_tokens"} & set(ok["keys"]), ok["keys"]
+    n = len(api_log())
+    cache = os.path.join(TMP, "oa-api.jsonl")
+    run("translate", BOOK, *OPENAI, "--think", "--cache", cache, "-o", os.path.join(TMP, "oa-api.epub"),
+        "--max-segments", "20", env={"OPENAI_API_KEY": "sk-thu"})
+    new = api_log()[n:]
+    assert sum("error" in x for x in new) == 1, "chỉ được bị từ chối một lần mỗi lần chạy"
+    assert new[-1]["effort"] == "high" and len(lines(cache)) >= 19, new[-1]
+
+
+@test("--provider openai: chấm bằng JSON schema chặt (strict), không rơi về chế độ thường")
+def _():
+    cache = os.path.join(TMP, "oa-strict.vi-cache.jsonl")
+    shutil.copy(CACHE, cache)
+    out = run("review", BOOK, *OPENAI, "--cache", cache, "--api-key", "sk-thu")
+    assert "không nhận ràng buộc JSON schema" not in out and "Đã chấm 6/6 đoạn trích" in out, out
+    assert api_log()[-1]["schema"], api_log()[-1]
+
+
+@test("Lỗi tài khoản: thiếu key, sai key, hết hạn mức → dừng ngay kèm gợi ý, không thử lại")
+def _():
+    n = len(api_log())
+    out = run("check", *OPENAI, expect=2)
+    assert "OPENAI_API_KEY" in out and len(api_log()) == n, "thiếu key thì không được gọi mạng"
+    out = run("check", *OPENAI, "--api-key", "k", "--model", "no-quota", expect=2)
+    assert "hết hạn mức" in out and "Thử lại sau" not in out, out
+    out = run("check", "--provider", "gemini", "--base-url", API_URL + "/v1", "--model", "bad-key",
+              env={"GOOGLE_API_KEY": "k"}, expect=2)
+    assert "Kiểm tra API key (GEMINI_API_KEY" in out, out
+
+
+@test("Chọn nhà cung cấp: --backend chỉ cho local, openrouter cần --model, biến môi trường mặc định")
+def _():
+    out = run("check", "--provider", "claude", "--backend", "ollama", expect=2)
+    assert "--backend chỉ dùng cho model trên máy" in out, out
+    assert "cần --model" in run("check", "--provider", "openrouter", expect=2)
+    assert "không hợp lệ: sai" in run("check", env={"EPUBTR_PROVIDER": "sai"}, expect=2)
+    env = {"EPUBTR_PROVIDER": "gemini", "EPUBTR_MODEL": "rieng", "GEMINI_API_KEY": "k"}
+    assert "Model  : rieng" in run("check", "--base-url", API_URL + "/v1", env=env)
+    assert api_log()[-1]["model"] == "rieng" and "temperature" in api_log()[-1]["keys"]
+    out = run("check", *OPENAI, "--api-key", "k", env={"EPUBTR_MODEL": "qwen3:14b"})
+    assert "Model  : gpt-6.3-astra" in out, "EPUBTR_MODEL của local không được gửi cho nơi khác"
+    out = run("check", "--provider", "local", "--base-url", API_URL, env=env)
+    assert "Model  : gemma4:12b-it-qat" in out and "(ollama)" in out, out
+
+
+if HAS_ANTHROPIC:
+    @test("--provider claude: run cả pipeline, không gửi temperature, system có cache, schema hợp lệ")
+    def _():
+        d = os.path.join(TMP, "claude")
+        os.makedirs(d)
+        book = os.path.join(d, "sach.epub")
+        shutil.copy(BOOK, book)
+        out = run("run", book, *CLAUDE, "--no-pause", env={"ANTHROPIC_API_KEY": "sk-ant-thu"})
+        assert "Bước 5/5 · Đóng gói" in out and "39/40 đoạn đã có bản dịch" in out, out
+        assert "bắt được 3/3 lỗi cài sẵn" in out and "không nhận ràng buộc" not in out, out
+        assert "giải phóng model" not in out, "không có model trên máy để gỡ"
+        calls = api_log("/v1/messages")
+        assert calls and not any("error" in x for x in calls), calls[:2]
+        assert {x["model"] for x in calls} == {"claude-opus-5-6"}
+        # SDK 0.x gửi key qua x-api-key, từ 2.x qua Authorization: Bearer.
+        assert {x["auth"].replace("Bearer ", "") for x in calls} == {"sk-ant-thu"}
+        assert {x["effort"] for x in calls} == {"low"}
+        assert all("fallbacks" in x["keys"] and "server-side-fallback" in x["beta"] for x in calls)
+        assert any(x["schema"] for x in calls), "bước chấm phải gửi JSON schema"
+
+    @test("--provider claude: model không nhận effort thì tự bỏ; bị từ chối thì giữ tiếng Anh")
+    def _():
+        out = run("check", *CLAUDE, "--api-key", "k", "--model", "claude-haiku-4-5")
+        assert "✓ giữ đúng thẻ" in out and api_log()[-1]["effort"] is None, out
+        assert "fallbacks" not in api_log()[-1]["keys"], "model này không có cơ chế chuyển model"
+        cache = os.path.join(TMP, "refuse.jsonl")
+        out = run("translate", BOOK, *CLAUDE, "--api-key", "k", "--model", "claude-refuses",
+                  "--cache", cache, "-o", os.path.join(TMP, "refuse.epub"))
+        assert out.count("từ chối trả lời") == 1, out
+        recs = lines(cache)
+        assert recs and not any("ather" in r["en"] for r in recs), "phần viết dở khi bị từ chối phải bỏ"
+
+    @test("--provider claude: thiếu thông tin đăng nhập thì báo rõ, không gọi mạng")
+    def _():
+        n = len(api_log())
+        out = run("check", *CLAUDE, expect=2, env={"HOME": TMP, "XDG_CONFIG_HOME": TMP})
+        assert "ANTHROPIC_API_KEY" in out and len(api_log()) == n, out
+else:
+    print("  – bỏ qua 3 bài --provider claude: chưa cài thư viện anthropic")
+
+
+api_server.terminate()
 server.terminate()
 ok = sum(1 for _, passed, _ in RESULTS if passed)
 print(f"\n{ok}/{len(RESULTS)} bài kiểm tra đạt.")

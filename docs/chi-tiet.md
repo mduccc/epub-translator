@@ -182,6 +182,11 @@ Tin nhắn người dùng gồm `--context` đoạn dịch ngay trước (mặc 
 
 - **`--backend ollama`** (mặc định) dùng API `/api/chat` của Ollama. Script tự gửi `num_ctx` (cửa sổ ngữ cảnh), `num_predict` (giới hạn token đầu ra), `keep_alive: 30m` (giữ model trong RAM giữa các lượt) và `think: false`. Model không có chế độ thinking mà từ chối tham số `think` thì script tự bỏ tham số này.
 - **`--backend openai`** dùng `/chat/completions`, chạy được với LM Studio, `mlx_lm.server`, `llama-server`. Thinking và cửa sổ ngữ cảnh khi đó do server quyết định (cài trong LM Studio).
+- **`--provider claude | openai | gemini | openrouter`** gọi model của nhà cung cấp thay cho model trên máy. Claude dùng SDK `anthropic`; ba nơi còn lại dùng `/chat/completions`. Những điểm khác với model trên máy:
+  - Phần lớn model qua API luôn suy luận, không tắt được. Script yêu cầu mức suy luận thấp (`low`), và mức `high` khi có `--think`. Vì phần suy luận tính vào giới hạn đầu ra, mỗi lượt được cộng thêm 8192 token (16384 khi `--think`).
+  - Tham số mà model không nhận (`temperature`, mức suy luận) được bỏ sau lần từ chối đầu tiên. Claude không bao giờ được gửi `temperature`, nên `--temperature` không có tác dụng với Claude.
+  - Khi bộ lọc nội dung của nhà cung cấp từ chối, câu trả lời bị bỏ và đoạn được dịch lại riêng; vẫn bị từ chối thì giữ tiếng Anh và ghi vào báo cáo. Với các model Claude có hỗ trợ, API tự chuyển lượt bị từ chối sang một model Claude khác (server-side fallback).
+  - Thiếu key, sai key, hết hạn mức: dừng ngay. Quá tải hoặc vượt tốc độ cho phép (HTTP 429, 5xx): chờ theo `Retry-After` rồi thử lại.
 - **Giới hạn token đầu ra** mỗi lượt = 1,5 × số ký tự bản gốc + 512, tối thiểu 1024 (lô 1800 ký tự → khoảng 3200 token). Bản dịch tiếng Việt thực tế chỉ tốn khoảng 0,3–0,5 token mỗi ký tự gốc, nên mức này dư nhiều lần. Đặt cao **không làm chậm** (model dừng khi viết xong), nó chỉ là trần an toàn. Giám khảo dùng 512 + 200 token mỗi đoạn văn trong đoạn trích. `--max-tokens` ghi đè mức tự tính.
 - **Prompt + đầu ra phải vừa cửa sổ ngữ cảnh** (mặc định 8192). Nếu giới hạn đặt quá lớn so với ngữ cảnh, script kẹp lại và cảnh báo; khi đó tăng `--num-ctx`. Đổi `num_ctx` làm Ollama nạp lại model, nên giá trị này giữ cố định suốt một lần chạy.
 - **Bật `--think`** (không khuyên dùng): script cộng thêm `--think-budget` (mặc định 4096) token cho phần suy nghĩ và mở ngữ cảnh lên 16384.
@@ -261,7 +266,7 @@ Bản dịch được chia thành các **đoạn trích** khoảng một trang (
 Chi tiết kỹ thuật:
 
 - **Liệt kê lỗi trước, chấm sau.** Thứ tự trường trong JSON (`van_de` trước `diem`) buộc model tìm lỗi rồi mới cho điểm, nên điểm bám vào lỗi đã tìm.
-- **JSON schema.** Với Ollama, schema được gửi qua tham số `format`; với backend openai qua `response_format`. Server không hỗ trợ (HTTP 400) thì script tự chuyển sang chế độ thường.
+- **JSON schema.** Với Ollama, schema được gửi qua tham số `format`; với backend openai và các API tương thích qua `response_format`, với Claude qua `output_config.format`. Server không hỗ trợ (HTTP 400) thì script tự chuyển sang chế độ thường.
 - **Bộ đọc nới lỏng.** Bỏ `<think>`, ```` ``` ````, lời dẫn, dấu phẩy thừa; chấp nhận tên tiêu chí viết có dấu ("Xưng hô") hay mức chấm viết khác ("Tốt", "khá", "lỗi"). Không đọc được thì chấm lại một lần ở nhiệt độ 0,3; vẫn hỏng thì bỏ qua đoạn trích đó và lần chạy sau sẽ thử lại.
 - **Kiểm tra trích dẫn.** Cụm "trich" được so (không phân biệt hoa thường, ngoặc kép, khoảng trắng) với bản dịch. Không khớp nguyên văn thì nhận xét được gắn cảnh báo "có thể không chính xác".
 - **Lưu và chạy tiếp.** Mỗi kết quả lưu ngay vào `sách.vi-review.jsonl`, khoá bằng mã băm của (phiên bản prompt, tên model, bảng nhân vật, bản dịch của đoạn trích). Chạy lại thì chỉ chấm đoạn trích mới hoặc đã đổi. Sửa bảng nhân vật hoặc đổi model thì toàn bộ được chấm lại.
@@ -293,7 +298,8 @@ Chỉ cần mạng **một lần** để cài đặt và tải model. Sau đó m
 - macOS trên Apple Silicon (M1–M4). Linux và Windows cũng chạy được script, chỉ có `setup_mac.sh` là dành riêng cho Mac.
 - Python 3.9 trở lên.
 - Khoảng 10GB ổ trống cho model.
-- Một trong các backend: **Ollama** (dễ nhất), **LM Studio** (thường nhanh hơn trên Mac nhờ MLX), `mlx_lm.server` hoặc `llama-server`.
+- Để chạy model trên máy, một trong các backend: **Ollama** (dễ nhất), **LM Studio** (thường nhanh hơn trên Mac nhờ MLX), `mlx_lm.server` hoặc `llama-server`.
+- Hoặc API key của một nhà cung cấp: Claude, OpenAI, Gemini, OpenRouter. Khi đó không cần Apple Silicon, không cần ổ trống cho model, nhưng cần mạng trong suốt lúc dịch.
 
 ### 3.2. Cài tự động (khuyên dùng)
 
@@ -303,6 +309,7 @@ cd epub-translator
 # hoặc
 ./setup_mac.sh qwen3:14b             # chọn model khác
 ./setup_mac.sh lmstudio              # chỉ cài phần Python, bạn tự dùng LM Studio
+./setup_mac.sh claude                # chỉ cài phần Python, dùng API (claude | openai | gemini | openrouter)
 ```
 
 Script sẽ lần lượt:
@@ -355,6 +362,16 @@ mlx_lm.server --model <repo-model-MLX-4bit> --port 8080
 # rồi chạy script với:
 --backend openai --base-url http://localhost:8080/v1 --model <repo-model-MLX-4bit>
 ```
+
+*D. Model qua API*
+
+```bash
+.venv/bin/python3 -m pip install anthropic   # chỉ cần cho --provider claude
+export ANTHROPIC_API_KEY="..."               # hoặc OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY
+python3 epub_translate.py check --provider claude
+```
+
+Dịch vụ khác tương thích OpenAI: `--provider openai --base-url <địa chỉ>/v1 --model <tên>`, key đặt ở `OPENAI_API_KEY`.
 
 ### 3.4. Kiểm tra cài đặt
 
@@ -418,7 +435,10 @@ Model mặc định của mọi lệnh là `gemma4:12b-it-qat`. Đổi cho một
 
 ```bash
 export EPUBTR_MODEL=qwen3:14b
+export EPUBTR_PROVIDER=claude       # đổi nhà cung cấp mặc định (không đặt: local)
 ```
+
+`EPUBTR_MODEL` chỉ áp dụng cho nhà cung cấp mặc định. Khi chọn nơi khác bằng `--provider`, script dùng model mặc định của nơi đó.
 
 ### 4.2. Chạy từng bước (khi muốn kiểm soát từng khâu)
 
@@ -529,9 +549,11 @@ python3 epub_translate.py translate sach.epub --model TÊN [tuỳ chọn]
 
 | Tuỳ chọn | Mặc định | Ý nghĩa |
 |---|---|---|
-| `--model` | `gemma4:12b-it-qat` | Tên model. Đổi mặc định bằng biến môi trường `EPUBTR_MODEL` |
-| `--backend` | `ollama` | `ollama` hoặc `openai` (LM Studio, mlx_lm, llama.cpp) |
-| `--base-url` | `http://localhost:11434` / `http://localhost:1234/v1` | Địa chỉ server |
+| `--provider` | `local` | `local` (model trên máy), `claude`, `openai`, `gemini`, `openrouter`. Đổi mặc định bằng biến môi trường `EPUBTR_PROVIDER` |
+| `--model` | `gemma4:12b-it-qat` / `claude-opus-5-6` / `gpt-6.3-astra` / `gemini-helium` | Tên model, mặc định theo `--provider` (`openrouter` phải chỉ định). Đổi mặc định bằng biến môi trường `EPUBTR_MODEL` |
+| `--backend` | `ollama` | Server cho `--provider local`: `ollama` hoặc `openai` (LM Studio, mlx_lm, llama.cpp) |
+| `--base-url` | `http://localhost:11434` / `http://localhost:1234/v1` / địa chỉ chính thức của API | Địa chỉ server |
+| `--api-key` | biến môi trường | API key. Nên đặt qua `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` để key không nằm trong lịch sử lệnh |
 | `--glossary` | | File bảng nhân vật và thuật ngữ |
 | `--prompt-file` | | File thay phần phong cách (kể cả ví dụ) của prompt |
 | `--temperature` | `0.4` | Cao: văn bay hơn nhưng dễ "sáng tác". Thấp: sát nghĩa hơn |
@@ -541,8 +563,8 @@ python3 epub_translate.py translate sach.epub --model TÊN [tuỳ chọn]
 | `--retries` | `2` | Số lần dịch lại một đoạn lỗi |
 | `--max-tokens` | tự tính | Giới hạn token đầu ra mỗi lượt (mặc định 1,5 × ký tự gốc + 512, tối thiểu 1024) |
 | `--num-ctx` | `8192` (`16384` khi `--think`) | Cửa sổ ngữ cảnh (Ollama). Tăng nếu glossary rất dài hoặc tăng `--max-tokens` |
-| `--think` | tắt | Bật chế độ suy nghĩ. Không khuyên dùng: chậm gấp nhiều lần |
-| `--think-budget` | `4096` | Token cộng thêm cho phần suy nghĩ khi `--think` |
+| `--think` | tắt | Bật chế độ suy nghĩ (qua API: tăng mức suy luận từ `low` lên `high`). Không khuyên dùng với model trên máy: chậm gấp nhiều lần |
+| `--think-budget` | `4096` khi `--think`; API: `8192`, hoặc `16384` khi `--think` | Token cộng thêm cho phần suy nghĩ |
 | `--keep-loaded` | tắt | Giữ model trong RAM thêm 30 phút khi xong. Mặc định: giải phóng ngay |
 | `--timeout` | `900` | Giây chờ tối đa mỗi lượt gọi |
 | `--max-segments` | | **Chỉ để thử**: dịch N đoạn chưa có trong cache rồi dừng. Dịch cả cuốn thì bỏ tuỳ chọn này |
@@ -564,7 +586,7 @@ Giám khảo là model bạn truyền vào `--model`. Để "chính model đó c
 
 | Tuỳ chọn | Mặc định | Ý nghĩa |
 |---|---|---|
-| `--model`, `--backend`, `--base-url`, `--max-tokens`, `--num-ctx`, `--think`, `--keep-loaded`, `--timeout` | | Như `translate` |
+| `--provider`, `--model`, `--backend`, `--base-url`, `--api-key`, `--max-tokens`, `--num-ctx`, `--think`, `--keep-loaded`, `--timeout` | | Như `translate` |
 | `--glossary` | | Bảng nhân vật: căn cứ để chấm xưng hô và thuật ngữ. **Nên dùng đúng file khi dịch** |
 | `--cache` | `sach.vi-cache.jsonl` | Bản dịch cần chấm |
 | `--report` | `sach.vi-review.html` | File báo cáo |
@@ -747,6 +769,10 @@ Một dòng trong cache trông như sau:
 | Mỗi lần chạy chỉ dịch được một ít rồi dừng | Bạn đang dùng `--max-segments` (chế độ dịch thử). Bỏ tuỳ chọn này để dịch cả cuốn; phần đã dịch vẫn giữ trong cache |
 | `Không kết nối được tới server model` | Mở app Ollama (`open -a Ollama`) hoặc bật server trong LM Studio |
 | `HTTP 404 … not found` | Sai tên model. Xem `ollama list`, hoặc `ollama pull <tên>` |
+| `Chưa có API key cho …`, `HTTP 401` | Đặt đúng biến môi trường của nhà cung cấp (mục 3.3 D) trong cùng cửa sổ Terminal |
+| `đã hết hạn mức hoặc hết tiền` | Nạp thêm ở trang quản lý của nhà cung cấp rồi chạy lại đúng lệnh; phần đã dịch vẫn còn trong cache |
+| `Thiếu thư viện anthropic` | `./setup_mac.sh claude` |
+| `… từ chối trả lời một lượt` | Bộ lọc nội dung của nhà cung cấp. Dịch các đoạn còn lại bằng nơi khác: chạy lại lệnh với `--provider` khác, phần đã dịch vẫn giữ |
 | Rất chậm, Memory Pressure đỏ | Đóng app khác, hoặc dùng model nhỏ hơn |
 | `check` báo "VI: (trống — model dùng hết lượt cho phần suy nghĩ…)" | Bạn đang dùng `--think`, hoặc Ollama cũ không hiểu `think: false`. Bỏ `--think`; cập nhật Ollama (`brew upgrade --cask ollama`) |
 | Script báo model vẫn suy nghĩ (thinking) | Ollama: cập nhật Ollama hoặc dùng bản model không-thinking. LM Studio: tắt Thinking/Reasoning trong cài đặt model |
@@ -778,10 +804,10 @@ python3 tests/run_tests.py
 Bộ test **không cần model và không cần mạng**:
 
 1. `tests/make_sample.py` tạo một EPUB 3 mẫu có đủ trường hợp khó: chú thích, neo, ngắt trang, `<br>`, `&nbsp;`, DOCTYPE XHTML 1.1, `<pre>`, khối hỗn hợp, bảng, danh sách, ảnh, tên file có dấu cách, đoạn trùng lặp.
-2. `tests/mock_server.py` là server giả lập Ollama/OpenAI, "dịch" bằng cách viết hoa và cố ý gây lỗi: HTTP 500 ở lượt đầu, gộp đoạn, mất thẻ, chèn chữ Trung, trả rỗng, chèn `<think>`, lời mở đầu, khối ```` ``` ````. Với `review`, nó đóng vai giám khảo: trả JSON bẩn (bọc ```` ``` ````, dấu phẩy thừa, câu trả lời hỏng), trích dẫn sai nguyên văn, dùng tên tiêu chí có dấu, trả HTTP 400 khi nhận `response_format`, và so sánh A/B có đoạn chuộng bản mới, có đoạn chuộng bản cũ.
-3. `tests/run_tests.py` chạy mọi lệnh rồi kiểm tra từng chi tiết của EPUB và báo cáo đầu ra, gồm Ctrl+C giữa chừng (kèm giải phóng model), chạy lại không gọi model thừa, `--fix`, `--undo-fixes`.
+2. `tests/mock_server.py` là server giả lập Ollama, OpenAI và Claude, "dịch" bằng cách viết hoa và cố ý gây lỗi: HTTP 500 ở lượt đầu, gộp đoạn, mất thẻ, chèn chữ Trung, trả rỗng, chèn `<think>`, lời mở đầu, khối ```` ``` ````. Với `review`, nó đóng vai giám khảo: trả JSON bẩn (bọc ```` ``` ````, dấu phẩy thừa, câu trả lời hỏng), trích dẫn sai nguyên văn, dùng tên tiêu chí có dấu, trả HTTP 400 khi nhận `response_format`, và so sánh A/B có đoạn chuộng bản mới, có đoạn chuộng bản cũ.
+3. `tests/run_tests.py` chạy mọi lệnh rồi kiểm tra từng chi tiết của EPUB và báo cáo đầu ra, gồm Ctrl+C giữa chừng (kèm giải phóng model), chạy lại không gọi model thừa, `--fix`, `--undo-fixes`, và các nhà cung cấp API.
 
-Kết quả mong đợi: `32/32 bài kiểm tra đạt.` Đặt `VERBOSE=1` để xem traceback khi có lỗi.
+Kết quả mong đợi: `39/39 bài kiểm tra đạt.` (36/36 nếu chưa cài `anthropic`, vì 3 bài cho Claude được bỏ qua). Đặt `VERBOSE=1` để xem traceback khi có lỗi.
 
 ---
 
@@ -790,7 +816,7 @@ Kết quả mong đợi: `32/32 bài kiểm tra đạt.` Đặt `VERBOSE=1` đ�
 ```
 epub-translator/
 ├── epub_translate.py       # toàn bộ chương trình (một file)
-├── requirements.txt        # lxml
+├── requirements.txt        # lxml (anthropic cài riêng khi dùng --provider claude)
 ├── setup_mac.sh            # cài đặt tự động trên macOS
 ├── glossary.example.md     # mẫu bảng nhân vật & xưng hô
 ├── README.md
