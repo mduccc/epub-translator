@@ -36,14 +36,21 @@ Kết quả nằm cạnh file sách: `~/Desktop/sach.vi.epub` (bản dịch), `~
 
 ## Dùng model qua API
 
-Mặc định model chạy trên máy (`--provider local`). Để dùng model của nhà cung cấp, đặt API key rồi thêm `--provider` vào bất kỳ lệnh nào có gọi model:
+Mặc định model chạy trên máy (`--provider local`). Để dùng model của nhà cung cấp, lưu API key vào file `.env` trong thư mục này (chỉ cần một lần; git bỏ qua file này):
 
 ```bash
-export OPENAI_API_KEY="..."
+cp .env.example .env     # bỏ qua nếu đã có .env
+open -t .env             # điền key vào dòng tương ứng, vd OPENAI_API_KEY=..., rồi lưu
+```
+
+Sau đó thêm `--provider` vào bất kỳ lệnh nào có gọi model:
+
+```bash
+python3 epub_translate.py check --provider openai      # thử một câu để kiểm tra key
 python3 epub_translate.py run ~/Desktop/sach.epub --provider openai --max-segments 40 --open
 ```
 
-| `--provider` | Biến môi trường chứa key | Model mặc định |
+| `--provider` | Dòng cần điền trong `.env` | Model mặc định |
 |---|---|---|
 | `local` | không cần | `gemma4:12b-it-qat` |
 | `claude` | `ANTHROPIC_API_KEY` | `claude-opus-5-6` |
@@ -57,7 +64,7 @@ Riêng Claude có thể đăng nhập bằng trình duyệt thay cho key:
 ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
 ```
 
-Đổi model bằng `--model`; đổi hẳn mặc định bằng `export EPUBTR_PROVIDER=openai`. Nội dung sách được gửi tới nhà cung cấp và tính phí theo token.
+Đổi model bằng `--model`; đổi hẳn mặc định bằng dòng `EPUBTR_PROVIDER=openai` trong `.env`. Nội dung sách được gửi tới nhà cung cấp và tính phí theo token.
 
 ## Bảng nhân vật
 
@@ -100,7 +107,7 @@ Xưng hô sai từ một chương nào đó: sửa bảng nhân vật, rồi d�
 |---|---|
 | `Không kết nối được tới server model` | `open -a Ollama` |
 | `HTTP 404 … not found` | Sai tên model; xem `ollama list` hoặc danh sách model của nhà cung cấp |
-| `Chưa có API key` / `HTTP 401` | Đặt đúng biến môi trường ở mục [Dùng model qua API](#dùng-model-qua-api) |
+| `Chưa có API key` / `HTTP 401` | Điền đúng key vào file `.env`, xem mục [Dùng model qua API](#dùng-model-qua-api) |
 | Mỗi lần chỉ dịch một ít rồi dừng | Bỏ `--max-segments` |
 | Rất chậm, Memory Pressure đỏ | Đóng các app nặng hoặc dùng model nhỏ hơn |
 | Chữ có dấu hiện ô vuông | `build ~/Desktop/sach.epub --drop-fonts` |

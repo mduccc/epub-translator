@@ -29,6 +29,7 @@ RESULTS = []
 # Môi trường sạch: API key và mặc định riêng của người chạy không được ảnh hưởng tới kiểm thử.
 ENV = {k: v for k, v in os.environ.items()
        if not k.startswith(("EPUBTR_", "ANTHROPIC_", "OPENAI_", "GEMINI_", "GOOGLE_", "OPENROUTER_"))}
+ENV["EPUBTR_ENV_FILE"] = os.path.join(TMP, "khong-co.env")      # không đọc .env thật của người chạy
 
 
 # ----------------------------------------------------------------- tiện ích
@@ -620,6 +621,21 @@ def _():
     assert "Model  : gpt-6.3-astra" in out, "EPUBTR_MODEL của local không được gửi cho nơi khác"
     out = run("check", "--provider", "local", "--base-url", API_URL, env=env)
     assert "Model  : gemma4:12b-it-qat" in out and "(ollama)" in out, out
+
+
+@test("File .env: đọc key và mặc định, bỏ ngoặc / chú thích / dòng trống, biến có sẵn được ưu tiên")
+def _():
+    path = os.path.join(TMP, "thu.env")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("# chú thích\nANTHROPIC_API_KEY=\nexport OPENAI_API_KEY=“sk-tu-file”  # của tôi\n"
+                "EPUBTR_PROVIDER = openai\n#EPUBTR_MODEL=khong-dung\n")
+    url = ["--base-url", API_URL + "/v1"]
+    out = run("check", *url, env={"EPUBTR_ENV_FILE": path})
+    assert "Model  : gpt-6.3-astra" in out, out
+    assert api_log()[-1]["auth"] == "Bearer sk-tu-file", api_log()[-1]
+    run("check", *url, env={"EPUBTR_ENV_FILE": path, "OPENAI_API_KEY": "sk-san"})
+    assert api_log()[-1]["auth"] == "Bearer sk-san", api_log()[-1]
+    assert ".env" in run("check", "--provider", "gemini", env={"EPUBTR_ENV_FILE": path}, expect=2)
 
 
 if HAS_ANTHROPIC:

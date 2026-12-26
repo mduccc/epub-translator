@@ -367,9 +367,12 @@ mlx_lm.server --model <repo-model-MLX-4bit> --port 8080
 
 ```bash
 .venv/bin/python3 -m pip install anthropic   # chỉ cần cho --provider claude
-export ANTHROPIC_API_KEY="..."               # hoặc OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY
+cp .env.example .env                         # bỏ qua nếu đã có .env
+open -t .env                                 # điền ANTHROPIC_API_KEY=... (hoặc key của nơi khác)
 python3 epub_translate.py check --provider claude
 ```
+
+Script tự đọc file `.env` nằm cạnh `epub_translate.py`, chạy từ thư mục nào cũng được. Biến môi trường đã đặt sẵn trong Terminal được ưu tiên hơn `.env`. File `.env` nằm trong `.gitignore`.
 
 Dịch vụ khác tương thích OpenAI: `--provider openai --base-url <địa chỉ>/v1 --model <tên>`, key đặt ở `OPENAI_API_KEY`.
 
@@ -431,11 +434,11 @@ caffeinate -i python3 epub_translate.py run sach.epub --no-pause --open
 python3 epub_translate.py run sach.epub --glossary glossary.md --model qwen3:14b --no-review
 ```
 
-Model mặc định của mọi lệnh là `gemma4:12b-it-qat`. Đổi cho một lần bằng `--model`, hoặc đổi luôn mặc định bằng biến môi trường (thêm vào `~/.zshrc`):
+Model mặc định của mọi lệnh là `gemma4:12b-it-qat`. Đổi cho một lần bằng `--model`, hoặc đổi luôn mặc định trong file `.env`:
 
 ```bash
-export EPUBTR_MODEL=qwen3:14b
-export EPUBTR_PROVIDER=claude       # đổi nhà cung cấp mặc định (không đặt: local)
+EPUBTR_MODEL=qwen3:14b
+EPUBTR_PROVIDER=local       # local | claude | openai | gemini | openrouter
 ```
 
 `EPUBTR_MODEL` chỉ áp dụng cho nhà cung cấp mặc định. Khi chọn nơi khác bằng `--provider`, script dùng model mặc định của nơi đó.
@@ -553,7 +556,7 @@ python3 epub_translate.py translate sach.epub --model TÊN [tuỳ chọn]
 | `--model` | `gemma4:12b-it-qat` / `claude-opus-5-6` / `gpt-6.3-astra` / `gemini-helium` | Tên model, mặc định theo `--provider` (`openrouter` phải chỉ định). Đổi mặc định bằng biến môi trường `EPUBTR_MODEL` |
 | `--backend` | `ollama` | Server cho `--provider local`: `ollama` hoặc `openai` (LM Studio, mlx_lm, llama.cpp) |
 | `--base-url` | `http://localhost:11434` / `http://localhost:1234/v1` / địa chỉ chính thức của API | Địa chỉ server |
-| `--api-key` | biến môi trường | API key. Nên đặt qua `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` để key không nằm trong lịch sử lệnh |
+| `--api-key` | đọc từ `.env` | API key. Nên điền vào file `.env` qua `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` để key không nằm trong lịch sử lệnh |
 | `--glossary` | | File bảng nhân vật và thuật ngữ |
 | `--prompt-file` | | File thay phần phong cách (kể cả ví dụ) của prompt |
 | `--temperature` | `0.4` | Cao: văn bay hơn nhưng dễ "sáng tác". Thấp: sát nghĩa hơn |
@@ -769,7 +772,7 @@ Một dòng trong cache trông như sau:
 | Mỗi lần chạy chỉ dịch được một ít rồi dừng | Bạn đang dùng `--max-segments` (chế độ dịch thử). Bỏ tuỳ chọn này để dịch cả cuốn; phần đã dịch vẫn giữ trong cache |
 | `Không kết nối được tới server model` | Mở app Ollama (`open -a Ollama`) hoặc bật server trong LM Studio |
 | `HTTP 404 … not found` | Sai tên model. Xem `ollama list`, hoặc `ollama pull <tên>` |
-| `Chưa có API key cho …`, `HTTP 401` | Đặt đúng biến môi trường của nhà cung cấp (mục 3.3 D) trong cùng cửa sổ Terminal |
+| `Chưa có API key cho …`, `HTTP 401` | Điền đúng key của nhà cung cấp vào file `.env` (mục 3.3 D). Biến cùng tên đặt trong Terminal hoặc `~/.zshrc` sẽ thắng `.env` |
 | `đã hết hạn mức hoặc hết tiền` | Nạp thêm ở trang quản lý của nhà cung cấp rồi chạy lại đúng lệnh; phần đã dịch vẫn còn trong cache |
 | `Thiếu thư viện anthropic` | `./setup_mac.sh claude` |
 | `… từ chối trả lời một lượt` | Bộ lọc nội dung của nhà cung cấp. Dịch các đoạn còn lại bằng nơi khác: chạy lại lệnh với `--provider` khác, phần đã dịch vẫn giữ |
@@ -807,7 +810,7 @@ Bộ test **không cần model và không cần mạng**:
 2. `tests/mock_server.py` là server giả lập Ollama, OpenAI và Claude, "dịch" bằng cách viết hoa và cố ý gây lỗi: HTTP 500 ở lượt đầu, gộp đoạn, mất thẻ, chèn chữ Trung, trả rỗng, chèn `<think>`, lời mở đầu, khối ```` ``` ````. Với `review`, nó đóng vai giám khảo: trả JSON bẩn (bọc ```` ``` ````, dấu phẩy thừa, câu trả lời hỏng), trích dẫn sai nguyên văn, dùng tên tiêu chí có dấu, trả HTTP 400 khi nhận `response_format`, và so sánh A/B có đoạn chuộng bản mới, có đoạn chuộng bản cũ.
 3. `tests/run_tests.py` chạy mọi lệnh rồi kiểm tra từng chi tiết của EPUB và báo cáo đầu ra, gồm Ctrl+C giữa chừng (kèm giải phóng model), chạy lại không gọi model thừa, `--fix`, `--undo-fixes`, và các nhà cung cấp API.
 
-Kết quả mong đợi: `39/39 bài kiểm tra đạt.` (36/36 nếu chưa cài `anthropic`, vì 3 bài cho Claude được bỏ qua). Đặt `VERBOSE=1` để xem traceback khi có lỗi.
+Kết quả mong đợi: `40/40 bài kiểm tra đạt.` (37/37 nếu chưa cài `anthropic`, vì 3 bài cho Claude được bỏ qua). Đặt `VERBOSE=1` để xem traceback khi có lỗi.
 
 ---
 
@@ -819,6 +822,7 @@ epub-translator/
 ├── requirements.txt        # lxml (anthropic cài riêng khi dùng --provider claude)
 ├── setup_mac.sh            # cài đặt tự động trên macOS
 ├── glossary.example.md     # mẫu bảng nhân vật & xưng hô
+├── .env.example            # mẫu file .env chứa API key
 ├── README.md
 └── tests/
     ├── make_sample.py      # tạo EPUB mẫu

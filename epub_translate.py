@@ -5,7 +5,8 @@ epub_translate.py - Dịch sách EPUB tiếng Anh sang tiếng Việt bằng LLM
 
 --provider local (mặc định): model trên máy, qua Ollama hoặc mọi server tương thích OpenAI
            (LM Studio, mlx_lm.server, llama.cpp server) — chọn bằng --backend.
---provider claude | openai | gemini | openrouter: model của nhà cung cấp, cần API key.
+--provider claude | openai | gemini | openrouter: model của nhà cung cấp, cần API key
+           (điền vào file .env cạnh script, mẫu: .env.example).
 Phụ thuộc ngoài thư viện chuẩn: lxml, và anthropic nếu dùng --provider claude (./setup_mac.sh
 cài vào .venv; script tự dùng .venv nên chỉ cần gõ `python3`, không cần kích hoạt môi trường ảo).
 
@@ -71,6 +72,28 @@ try:
 except ImportError:  # pragma: no cover
     _reexec_in_venv()
     sys.exit("Thiếu thư viện lxml. Chạy ./setup_mac.sh để cài, hoặc:  python3 -m pip install lxml")
+
+
+def load_env_file() -> None:
+    """Nạp file .env cạnh script (API key, EPUBTR_*) vào môi trường. Biến đã đặt sẵn thắng file.
+
+    EPUBTR_ENV_FILE chỉ tới file khác (bộ kiểm thử dùng để không đụng tới key thật)."""
+    path = os.environ.get("EPUBTR_ENV_FILE") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            m = re.match(r"\s*(?:export\s+)?([A-Za-z_]\w*)\s*=(.*)", line)
+            if not m:
+                continue
+            # Bỏ chú thích cuối dòng và ngoặc kép, kể cả ngoặc cong do TextEdit tự đổi.
+            value = re.split(r"\s#", m.group(2))[0].strip().strip("\"'“”‘’")
+            if value and not os.environ.get(m.group(1)):
+                os.environ[m.group(1)] = value
+
+
+load_env_file()               # trước khi đọc các mặc định EPUBTR_* bên dưới
 
 
 # ---------------------------------------------------------------------------
@@ -922,7 +945,7 @@ class LLM:
         if not self.cloud:
             return ""
         if code in (401, 403) or "api key" in msg.lower():
-            return f"\n  → Kiểm tra API key ({self.cloud['env'][0]} hoặc --api-key)."
+            return f"\n  → Kiểm tra API key ({self.cloud['env'][0]} trong file .env)."
         if code == 402 or "insufficient_quota" in msg or "credit balance" in msg:
             return f"\n  → Tài khoản {self.cloud['name']} đã hết hạn mức hoặc hết tiền."
         if code == 404:
@@ -1073,8 +1096,8 @@ class LLM:
         except TypeError as e:
             if "authentication" not in str(e):
                 raise
-            raise LLMError("Chưa có thông tin đăng nhập Claude API: chạy `ant auth login`, hoặc đặt "
-                           "biến môi trường ANTHROPIC_API_KEY.") from None
+            raise LLMError("Chưa có thông tin đăng nhập Claude API: chạy `ant auth login`, hoặc điền "
+                           "ANTHROPIC_API_KEY vào file .env (mẫu: .env.example).") from None
         self.last_truncated = msg.stop_reason == "max_tokens"
         text = "".join(b.text for b in msg.content if b.type == "text")
         if msg.stop_reason == "refusal":
@@ -1088,8 +1111,8 @@ class LLM:
         if self.provider == "claude":
             return self._chat_claude(system, user, max_tokens, schema)
         if self.cloud and not self.api_key:
-            raise LLMError(f"Chưa có API key cho {self.cloud['name']}: đặt biến môi trường "
-                           f"{self.cloud['env'][0]}, hoặc dùng --api-key.")
+            raise LLMError(f"Chưa có API key cho {self.cloud['name']}: điền {self.cloud['env'][0]} "
+                           "vào file .env (mẫu: .env.example).")
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         t0 = time.time()
         if self.backend == "ollama":
@@ -2877,7 +2900,7 @@ def main(argv=None) -> int:
         p.add_argument("--base-url", help="địa chỉ server (mặc định: http://localhost:11434 cho "
                                           "ollama, http://localhost:1234/v1 cho openai, địa chỉ "
                                           "chính thức cho API)")
-        p.add_argument("--api-key", help="API key; nên đặt qua biến môi trường: "
+        p.add_argument("--api-key", help="API key; nên điền vào file .env thay vì gõ ở đây: "
                                          + ", ".join(c["env"][0] for c in PROVIDERS.values()))
         p.add_argument("--num-ctx", type=int, default=0,
                        help="cửa sổ ngữ cảnh cho Ollama (mặc định 8192; 16384 khi --think)")

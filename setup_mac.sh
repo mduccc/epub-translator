@@ -46,10 +46,11 @@ case "$MODEL" in claude|openai|gemini|openrouter)
     gemini)     KEY=GEMINI_API_KEY; M="" ;;
     openrouter) KEY=OPENROUTER_API_KEY; M=' --model "<tên model trên OpenRouter>"' ;;
   esac
+  [ -e .env ] || { cp .env.example .env; chmod 600 .env; }
   say "Xong phần Python."
   cat <<EOF
-   Đặt API key rồi kiểm tra:
-     export $KEY="<key của bạn>"
+   Mở file .env, điền key vào dòng $KEY=, lưu lại, rồi kiểm tra:
+     open -t .env
      python3 epub_translate.py check --provider $MODEL$M
 EOF
   exit 0
